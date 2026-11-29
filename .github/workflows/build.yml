@@ -1,0 +1,169 @@
+name: Build APK
+
+# Taruh di repo: .github/workflows/build-apk.yml
+# Upload prampass-apk.zip (tanpa diekstrak) ke root repo.
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+    inputs:
+      tanpa_firebase:
+        description: "Build tanpa plugin Firebase (untuk cek apakah crash dari Firebase)"
+        type: boolean
+        default: false
+      uji_emulator:
+        description: "Jalankan APK di emulator & simpan log crash"
+        type: boolean
+        default: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Ekstrak zip / cari project
+        run: |
+          if [ -f package.json ]; then
+            APP="$PWD"
+          else
+            Z=$(find . -maxdepth 2 -iname '*.zip' -not -path './node_modules/*' | head -n1)
+            if [ -z "$Z" ]; then echo "::error::Tidak ada file .zip di repo"; exit 1; fi
+            echo "Memakai $Z"
+            mkdir -p _app
+            unzip -q -o "$Z" -d _app
+            P=$(find _app -name package.json -not -path '*/node_modules/*' | head -n1)
+            if [ -z "$P" ]; then echo "::error::package.json tidak ditemukan di dalam zip"; exit 1; fi
+            APP=$(cd "$(dirname "$P")" && pwd)
+          fi
+          echo "APP_DIR=$APP" >> "$GITHUB_ENV"
+          ls -la "$APP"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Install dependencies
+        working-directory: ${{ env.APP_DIR }}
+        run: npm install
+
+      - name: Cek google-services.json
+        env:
+          GS_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+          SKIP_FB: ${{ inputs.tanpa_firebase }}
+        run: |
+          if [ -n "$GS_JSON" ] && [ "$SKIP_FB" != "true" ]; then
+            echo "HAS_GS=1" >> "$GITHUB_ENV"
+          else
+            echo "::warning::Plugin Firebase native dilepas (secret kosong atau dimatikan manual). Push & login Google native nonaktif."
+          fi
+
+      - name: Lepas plugin Firebase
+        if: env.HAS_GS != '1'
+        working-directory: ${{ env.APP_DIR }}
+        run: npm uninstall @capacitor-firebase/authentication @capacitor/push-notifications
+
+      - name: Generate project Android
+        working-directory: ${{ env.APP_DIR }}
+        run: npx cap add android
+
+      - name: Aktifkan Google Sign-In di plugin
+        if: env.HAS_GS == '1'
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          sed -i '/^ext {/a\    rgcfaIncludeGoogle = true' android/variables.gradle
+          cat android/variables.gradle
+
+      - name: Pasang google-services.json
+        if: env.HAS_GS == '1'
+        working-directory: ${{ env.APP_DIR }}
+        env:
+          GS_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+        run: printf '%s' "$GS_JSON" > android/app/google-services.json
+
+      - name: Izin mikrofon (untuk telepon)
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          M=android/app/src/main/AndroidManifest.xml
+          sed -i 's#<application#<uses-permission android:name="android.permission.RECORD_AUDIO" />\n    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />\n    <application#' "$M"
+          grep -n "RECORD_AUDIO\|MODIFY_AUDIO" "$M"
+
+      - name: Keystore tetap (agar bisa update tanpa uninstall)
+        env:
+          KS_B64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
+        run: |
+          mkdir -p ~/.android
+          if [ -n "$KS_B64" ]; then
+            printf '%s' "$KS_B64" | base64 -d > ~/.android/debug.keystore
+          elif [ -f "$APP_DIR/debug.keystore" ]; then
+            cp "$APP_DIR/debug.keystore" ~/.android/debug.keystore
+          else
+            echo "::warning::Tidak ada keystore tetap: tanda tangan berubah tiap build."
+          fi
+
+      - name: Versi otomatis
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          sed -i "s/versionCode [0-9]*/versionCode ${{ github.run_number }}/; s/versionName \"[^\"]*\"/versionName \"1.0.${{ github.run_number }}\"/" android/app/build.gradle
+          grep -n "versionCode\|versionName" android/app/build.gradle
+
+      - name: Sync web assets
+        working-directory: ${{ env.APP_DIR }}
+        run: npx cap sync android
+
+      - name: Build APK
+        working-directory: ${{ env.APP_DIR }}/android
+        run: ./gradlew assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: prampass-apk
+          path: ${{ env.APP_DIR }}/android/app/build/outputs/apk/debug/app-debug.apk
+
+      # ---------- Uji di emulator, simpan log crash ----------
+      - name: Siapkan skrip emulator
+        if: inputs.uji_emulator
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/emu-logs"
+          cat > "$GITHUB_WORKSPACE/emu.sh" <<EOF
+          adb install -r "$APP_DIR/android/app/build/outputs/apk/debug/app-debug.apk"
+          adb logcat -c
+          adb shell am start -n id.web.caxastudio.prampass/.MainActivity
+          sleep 25
+          (adb shell pidof id.web.caxastudio.prampass && echo "APP BERJALAN" || echo "APP CRASH / TIDAK BERJALAN") > "$GITHUB_WORKSPACE/emu-logs/status.txt"
+          adb logcat -d -b crash > "$GITHUB_WORKSPACE/emu-logs/crash.txt"
+          adb logcat -d "*:E" > "$GITHUB_WORKSPACE/emu-logs/errors.txt"
+          adb exec-out screencap -p > "$GITHUB_WORKSPACE/emu-logs/screen.png"
+          EOF
+          sed -i 's/^          //' "$GITHUB_WORKSPACE/emu.sh"
+
+      - name: Aktifkan KVM
+        if: inputs.uji_emulator
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Jalankan di emulator
+        if: inputs.uji_emulator
+        continue-on-error: true
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 33
+          target: google_apis
+          arch: x86_64
+          script: bash ${{ github.workspace }}/emu.sh
+
+      - name: Upload log emulator
+        if: always() && inputs.uji_emulator
+        uses: actions/upload-artifact@v4
+        with:
+          name: emulator-logs
+          path: emu-logs
+          if-no-files-found: ignore
